@@ -261,7 +261,7 @@ Pure viewers execute **no workspace code** and receive **only one read-only file
 | **Orphan prevention** | Socket EOF exit + own process group (`setpgid`/`killpg`) + `pidfd`. *(Never set `PR_SET_PDEATHSIG` from a transient/tokio blocking thread—it fires on calling-thread exit.)* **Close-on-exec invariant:** every fd the host opens or receives is `CLOEXEC`, so a service inherits only fds 0–2 (§5.2 rule 9) | Socket EOF + `kqueue` parent-death watcher + `killpg` | Job Object `KILL_ON_JOB_CLOSE` |
 | **Runaway protection** | Per-request wall deadline in `scode-service` (counted from the `started` notice, §5.2 rule 3) → kill process group + sticky quarantine until `release_quarantine` | Same | Same |
 
-**`scode-acp` is the exception** (recorded decision, `research/notes/core-acp.md` §No self-sandbox): the viewer sandbox is inherited across `exec`, and the agents panel's whole job is `execve` of a user-chosen CLI that needs the network, the home directory and the workspace. It runs **unsandboxed** (`Launch::new_unsandboxed`) behind the trust gate (§2.1), the host supervisor's process group and deadline, the permission screen and redaction (§6.4).
+**`scode-acp` is the exception** (recorded decision, `research/notes/core-acp.md` §No self-sandbox): the viewer sandbox is inherited across `exec`, and the agents panel's whole job is `execve` of a user-chosen CLI that needs the network, the home directory and the workspace. It runs **unsandboxed** (`Launch::new_unsandboxed`) behind the trust gate (§2.1), the host supervisor's process group and deadline, the permission screen and redaction (§6.4). **C4 extensions** (`scode-ext-host`) apply the same Linux self-sandbox (empty Landlock ruleset, `--sandbox` argv) *and* the capability layer — grants, redaction, receipts and, as built since F3, consent `scope` enforcement (§6.4).
 
 ### 6.4 Panel Services as Built — Agents (`scode-acp`) and the Extension Host (`scode-ext-host`)
 
@@ -297,9 +297,34 @@ Pure viewers execute **no workspace code** and receive **only one read-only file
 | Instantiation budget | `scode_ext::wasm::INSTANTIATION_EPOCH_TICKS` no longer exists: the install trial and `activate` run under the store's epoch deadline (the activation budget, 500 ms) with a wall check after `instantiate` returns `epoch` when it overran without a ticker (5.19 s hang → 559 ms `E_TIMEOUT`); `INSTANTIATION_FUEL` still bounds a tight loop (47–73 ms) |
 | Document sync | a 1 MiB `document { text }` arrives in **one frame** (the text rides in the payload, §5.2 rule 1; 70–120 ms; was ≥ 33 × 32 KiB chunks); `more: true` chunking stays as the compatible path |
 | Store memory | `MemoryLimiter` counts **every** memory of the store against `memory_pages` (64 MiB); ≤ `MAX_MEMORIES_PER_INSTANCE = 64`; a refused creation is a `memory` fault (`E_PERMISSION`) |
-| Cancelled broadcast | `event` to `*` checks cancellation before every target: the extensions not yet visited go to `skipped` (their instance untouched), the one in flight gets `E_CANCELLED` |
+| Cancelled broadcast | `event` to `*` checks cancellation before every target: the extensions not yet visited go to `skipped` (their instance untouched), the one in flight gets `E_CANCELLED`; since F3 the reply also carries `skippedReasons` (below) |
 | Idle exit | the ticker exits 0 only once `serving == 0` **and** `REPLY_GRACE = 100 ms` passed since the last answer, so the reply is always written |
-| `scope` | stored on the receipt; enforcement is the F3 workstream (pass 2 of this sync) |
+| Guest error strings | a guest `err` from `call` or `activate` is kept up to `MAX_GUEST_ERROR_BYTES = 16 KiB` on a character boundary: `call` → `E_PARSE "extension refused <op>: …"` with detail `guest error string cut at <kept> of <real> bytes`; `activate` → the sticky `protocol` fault with the same note (was: the whole string, bounded only by the 64 MiB memory cap; a 102 400-byte `err` now reaches the host as 16 408 bytes) |
+| Consent `scope` | **enforced** since F3 (`crates/scode-ext/src/scope.rs`, `services/scode-ext-host/src/service.rs`; `research/notes/audit-v3-fix-ext-scope.md`) — grammar, requests and refusals below |
+
+**Consent scope enforcement** (as built, F3):
+
+| scope | meaning | checked against |
+|---|---|---|
+| `global` | unrestricted (`Scope::parse("")` is accepted for callers without a scope; a receipt must still name one) | nothing |
+| `workspace:<id>` | one workspace; `<id>` = 1..=256 bytes without control or whitespace (`MAX_WORKSPACE_ID_BYTES`) | the `workspaceId` of the request and of the pushed document |
+| `roots:<pattern>,<pattern>…` | local documents whose normalised path matches any pattern; the whole scope ≤ `MAX_SCOPE_BYTES = 1024`, a document path ≤ `MAX_PATH_BYTES = 4096` | the uri of the pushed document, **at `editor.read` only** |
+
+Pattern grammar (`RootPattern`): POSIX path over `/`-separated segments, lexically normalised like the document path (`//`, `.`, `..` resolved; leading `/` kept, trailing one dropped). `*` = a run inside one segment (never `/`), `?` = exactly one character, a segment that is exactly `**` = any number of segments including none (`**` glued to other characters is a `*` run); a pattern without `*`/`?` is a directory covering itself and everything under it (`/proj` covers `/proj/a.rs`, not `/project/x.rs`); case-sensitive. A document path is `file:///p` or `file://localhost/p` (authority case-insensitive), percent-decoded and normalised; an escape that is not valid UTF-8, a control character, a path over 4096 bytes, or any other scheme (`untitled:`, `https:`, a bare path) is never covered. Matching never touches the filesystem: `..` escapes are refused lexically. Pure linear walk (two cursors, backtracking only to the last `**`, one allocation per check): 3 adversarial ≤ 1 KiB patterns over 4 KiB paths in 1.43 ms (debug); a 512-case property test against a brute-force reference.
+
+Requests (all additions optional and additive): `install { id?, grants?, scope, source, workspaceId? }`, `call { id, op, params, workspaceId? }`, `event { id: "x" | "*", event, workspaceId? }`, `document { doc?, text, more?, workspaceId? }` (the first chunk carries `workspaceId`; a later chunk may repeat it, a different one is `E_CONFLICT`). Unknown parameters stay `E_PARSE` (`activate`, `deactivate`, `close` take no `workspaceId`).
+
+| where | rule | refusal |
+|---|---|---|
+| `install` | `scope` must parse (after the package is consumed, before anything is compiled or replaced); `workspace:<id>` needs `workspaceId == <id>` | `E_PARSE "receipt scope invalid"` (detail: the reason); `E_PERMISSION "scope workspace:<id> needs workspaceId <id>, the install names none\|<x>"` |
+| `document` | **never refused for scope** — one snapshot serves every extension, so refusing would let a `roots:` extension block a global one; reads fail per extension instead | — |
+| `call` | `workspace:<id>` needs `workspaceId == <id>` before the guest runs; `roots:` never gates `call`/`event` (they are not about a document) | `E_PERMISSION "scope workspace:<id> needs workspaceId <id>, the call names none\|<x>"` |
+| `call` with `op = "editor.read"` | the host's `editor-read` answer for the snapshot: `roots:` against its uri, `workspace:<id>` against its `workspaceId` (absent = unknown) | the guest gets `denied: scope <scope> does not cover <uri>` / `denied: scope workspace:<id> requires workspaceId <id>, the document carries none\|<x>`; the reply is `E_PERMISSION "editor.read outside the granted scope"` with that text in the detail (`DENIED_BY_SCOPE`, next to the grant refusal) |
+| `event { id: "x" }` | as `call` | `E_PERMISSION "scope workspace:<id> needs workspaceId <id>, the event names none\|<x>"` |
+| `event { id: "*" }` | an out-of-scope target is not visited (one extension cannot block the others) | listed in `skipped`, `skippedReasons[id] = "scope"`, stays active, not faulted |
+| `status` | `extensions[].scope` = the scope as installed | — |
+
+`event` reply: `{ delivered: [{ id, removed }], skipped: ["<id>"…], skippedReasons: { "<id>": "inactive" \| "not_visited" \| "scope" }, failed: [{ id, error }] }` — `skipped` unchanged (bare ids), `skippedReasons` new and always present (`{}` when nothing was skipped). Compatibility: additive except that a `workspace:<id>` extension — whose scope was never checked before — now needs its `workspaceId` on `install`, `call`, `event` and the `document` it reads; the refusal names the needed id and happens at install time. Not scoped by uri: events still carry `uri`/`text`/`language-id`/`revision` to an extension holding `editor.read` whatever its `roots:` (an event is not a document read; a redaction rule would be a new decision). |
 
 ---
 
