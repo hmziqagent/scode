@@ -37,6 +37,21 @@ committed sync. Every mutant was killed by the invariant it was written for (the
 
 `AcpCatalog`, `DocSync`, `ExtRpc`, `LspSync`, `SaveWatch`, `SearchCancel` were not touched by the sync.
 
+### Pass 2 (same day: F2 scoped cancel + process-group notices, F3 scope enforcement)
+
+The pass-1 rows above were re-run on the final model (`ServiceLifecycle` 1.7 M states per run, 45 s) and all kill
+again; the new invariants get their own mutants (21 / 21 killed, `~/cache/tmp/docs-tla-sync-logs/mut-pass2*.log`):
+
+| Spec | Mutation | TLC result |
+|---|---|---|
+| `ServiceLifecycle` | `CancelScope` settles every request in flight, whatever its scope (consistent over-cancellation) | `ScopedCancelOwnScopeOnly` violated — 787 states |
+| `ServiceLifecycle` | `CancelScope` advances the generation (a scoped cancel behaves like `bump_gen`) | `NoStaleWaiter` violated — 787 states |
+| `ServiceLifecycle` | `Fault` leaves the reported process groups alive | `GroupsKilledWithProcess` violated — 76 states |
+| `ServiceLifecycle` | `Close` leaves the reported process groups alive | `GroupsKilledWithProcess` violated — 75 states |
+| `AcpApproval` | the service is killed and the host does not kill the reported agent group | `AgentGroupEndsWithTurn` violated — 16 states |
+| `AcpApproval` | `Finish` leaves the agent process group alive | `AgentGroupEndsWithTurn` violated — 15 states |
+| `AcpApproval` | `Cancel` leaves the agent process group alive | `AgentGroupEndsWithTurn` violated — 14 states |
+
 Commands (from a copy of `specs/tla`):
 
 ```sh

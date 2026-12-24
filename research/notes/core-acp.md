@@ -198,7 +198,7 @@ in < 2.5 s, pid gone, late `permission` → `E_PARSE`, a new turn asks again · 
 
 | Spec | Constants | Result |
 |---|---|---|
-| `AcpApproval.tla` | none | TLC green — **5 428 generated / 2 882 distinct**, depth 14 (2026-12-24 model: resolved target sets, `autoApprove`, updates and queued requests while a request is open, `allowed`/`written` counters; was 66 / 40 at `98b3ead`) |
+| `AcpApproval.tla` | none | TLC green — **12 604 generated / 4 040 distinct**, depth 14 (2026-12-24 model: resolved target sets, `autoApprove`, updates and queued requests while a request is open, `allowed`/`written` counters, the agent's reported process group `agentGroup` with `ServiceKilled`; pass 1: 5 428 / 2 882; was 66 / 40 at `98b3ead`) |
 | `AcpCatalog.tla` | `Timeout = 3`, `MaxClock = 5` | TLC green — 40 generated / 24 distinct, depth 9 |
 
 Invariants: `TypeOK`, `NoWriteWithoutDecision` (`written ≤ allowed`: every tool that ran was the tool of an
@@ -207,7 +207,9 @@ model), `OutsideRootNeverAsked` (asked ⇒ no target outside; a request without 
 empty set passes), `AutoAllowNeedsInsideTarget` (`auto_allow` ⇒ named targets, all inside),
 `DecisionAnsweredOnce` (`answers ≤ requests ≤ 2`, `pending ⇒ answers < requests`, a host decision ⇒ ≥ 1 answer),
 `CancelledEndsTurn`, `UpdateIsNotFatal` / `QueueIsNotFatal` (traffic while a request is open never ends the turn
-before it is decided), action property `NoWriteAfterCancel` (`[][cancelled ⇒ UNCHANGED vars]_vars`); catalog
+before it is decided), `AgentGroupEndsWithTurn` (no agent process group outlives the turn, whoever ended it:
+`Finish`, `Cancel`, `ServiceKilled` with the host's `killpg` of the reported group), action property `NoWriteAfterCancel`
+(`[][cancelled ⇒ UNCHANGED vars]_vars`); catalog
 `TypeOK`, `NoProbeOutlivesTimeout` (live ⇒ clock < Timeout), `NothingPublishedAfterKill`, `OnlyDonePublishes`.
 
 Mutation check (copies under `$TMPDIR/tla-mut`, tla2tools 2.19, Java 21; originals restored and
@@ -224,6 +226,7 @@ Mutation check (copies under `$TMPDIR/tla-mut`, tla2tools 2.19, Java 21; origina
 | `AcpApproval` (2026-12-24 model) | `Answer` leaves the permission open | `Error: Invariant DecisionAnsweredOnce is violated.` — 109 states |
 | `AcpApproval` (2026-12-24 model) | `AutoAllow` for a request naming no target / with a target outside | `Error: Invariant AutoAllowNeedsInsideTarget is violated.` — 28 / 37 states |
 | `AcpApproval` (2026-12-24 model) | `UpdateWhileOpen` / `QueueRequest` end the turn (pre-H7 behaviour) | `Error: Invariant UpdateIsNotFatal is violated.` — 27 states / `QueueIsNotFatal` — 26 states |
+| `AcpApproval` (pass 2) | `ServiceKilled` without the host's kill of the reported group / `Finish` or `Cancel` leaves the agent group | `Error: Invariant AgentGroupEndsWithTurn is violated.` — 16 / 15 / 14 states |
 | `AcpCatalog` | `Tick` no longer kills at the deadline | `Error: Invariant NoProbeOutlivesTimeout is violated.` — 25 states |
 | `AcpCatalog` | `Success` lands in `killed` with the catalog published | `Error: Invariant NothingPublishedAfterKill is violated.` (also hits `OnlyDonePublishes`) — 9 states |
 | `AcpCatalog` | `Crash` publishes the catalog | `Error: Invariant NothingPublishedAfterKill is violated.` — 5 states |
@@ -308,12 +311,17 @@ passes no secrets of its own.
 
 ## Residuals
 
-- **No `PR_SET_DEATHSIG`** (`#![forbid(unsafe_code)]`): orphan prevention relies on stdin EOF + the
-  explicit pgid kill on every service path. `rustix` 1.1.6 has no safe `parent_death_signal`.
+- **No `PR_SET_DEATHSIG`** (`#![forbid(unsafe_code)]`) — the orphan risk is closed by the `pgid` notices since F2 (2026-12-24,
+  `research/notes/audit-v3-fix-svc-m10-m16-m17.md`): the service reports every agent group the moment it is spawned
+  (`WorkerSink::spawned` → `{"notice":"pgid","pgid":N}`) and retires it with `pgid_clear`; the supervisor `SIGKILL`s the
+  reported groups wherever it kills the service's own group (close, fault, request deadline, hidden timer, drop, once more after
+  the reap), so a `SIGKILL`ed `scode-acp` leaves 0 agents (`services/scode-acp/tests/pgid_notice.rs`). Before that, orphan
+  prevention relied on stdin EOF + the explicit pgid kill on every service path the service itself could reach; `rustix` 1.1.6 has
+  no safe `parent_death_signal`.
 - **Synchronous loop** — resolved 2026-12-24 (`fix/acp` H6): `child::run_concurrent` is in use, `cancel`
   overtakes a running turn through the canceller, no request deadline bounds a turn. The agent's process
-  group under a `SIGKILL`ed service is the M17 second half (`fix/svc-m10-m16-m17`, `pgid` notices —
-  `docs/ARCHITECTURE-EXTENSIONS.md` §5.2 once merged).
+  group under a `SIGKILL`ed service was closed by F2 (`fix/svc-m10-m16-m17`, merged `534b1f7`: `pgid` notices,
+  `docs/ARCHITECTURE-EXTENSIONS.md` §5.2 rule 10).
 - **No `CLOEXEC` on the host socket dup** created by `child::run` (`crates/scode-service`): the agent
   inherits it (observed as fd 4). It is a host-crate fix (`O_CLOEXEC` on `try_clone_to_owned`), not
   in this crate's scope; the agent cannot use it to impersonate the host (it is the same end of the
