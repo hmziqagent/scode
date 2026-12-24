@@ -42,7 +42,7 @@ fn orientation_of(info: &Info) -> image::metadata::Orientation {
 
 /// Whether `info` is a 16-bit PNG, which never goes through the `image` crate: its 16-bit
 /// RGBA frame would be twice the bytes the header accounts.
-pub fn needs_streaming(info: &Info) -> bool {
+fn needs_streaming(info: &Info) -> bool {
     info.png.is_some_and(|png| png.bit_depth == 16)
 }
 
